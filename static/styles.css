@@ -469,6 +469,12 @@ body {
   text-align: center;
 }
 
+.status-card.complete-state {
+  max-width: 980px;
+  margin-top: 12px;
+  padding: 32px 28px;
+}
+
 /* Clean Architectural Stream Visualizer */
 .stream-visualizer {
   display: flex;
@@ -693,6 +699,7 @@ body {
 
 .complete-state .status-heading,
 .complete-state .summary-strip,
+.complete-state .verify-preview-box,
 .complete-state .complete-actions {
   opacity: 0;
   transform: translateY(6px);
@@ -703,10 +710,49 @@ body {
   animation-delay: 0.14s;
 }
 .complete-state .summary-strip {
-  animation-delay: 0.22s;
+  animation-delay: 0.2s;
+}
+.complete-state .verify-preview-box {
+  animation-delay: 0.25s;
 }
 .complete-state .complete-actions {
-  animation-delay: 0.28s;
+  animation-delay: 0.3s;
+}
+
+.verify-preview-box {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  overflow: hidden;
+  margin-bottom: 24px;
+  text-align: left;
+  background: var(--surface);
+}
+
+.verify-preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 16px;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--ink-secondary);
+}
+
+.verify-tag {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--blue-700);
+  background: var(--ice-50);
+  border: 1px solid var(--ice-200);
+  padding: 2px 8px;
+  border-radius: 6px;
+}
+
+.verify-table-wrap {
+  max-height: 320px;
+  overflow: auto;
 }
 
 @keyframes settleIn {

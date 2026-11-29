@@ -57,6 +57,8 @@
   const finalSize = document.getElementById("finalSize");
   const finalTime = document.getElementById("finalTime");
   const finalSheets = document.getElementById("finalSheets");
+  const verifyThead = document.getElementById("verifyThead");
+  const verifyTbody = document.getElementById("verifyTbody");
   const downloadBtn = document.getElementById("downloadBtn");
   const convertAnotherBtn = document.getElementById("convertAnotherBtn");
 
@@ -90,7 +92,7 @@
         state.downloadUrl = URL.createObjectURL(msg.blob);
         setTimeout(() => {
           stopTelemetryLoop();
-          showCompletionStage(s, state.downloadUrl);
+          showCompletionStage(s, state.downloadUrl, msg.previewRows);
         }, 260);
       } else if (msg.type === "error") {
         uploadProgressWrap.classList.add("hidden");
@@ -214,17 +216,16 @@
     switchStage(stageConfigure);
   }
 
-  function renderPreviewTable(preview) {
-    previewThead.innerHTML = "";
-    previewTbody.innerHTML = "";
+  function renderRowsIntoTable(rows, theadEl, tbodyEl) {
+    theadEl.innerHTML = "";
+    tbodyEl.innerHTML = "";
 
-    const rows = preview.rows || [];
-    if (!rows.length) {
+    if (!rows || !rows.length) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
       td.textContent = "No rows found in file.";
       tr.appendChild(td);
-      previewTbody.appendChild(tr);
+      tbodyEl.appendChild(tr);
       return;
     }
 
@@ -241,7 +242,7 @@
       th.textContent = headerCells[c] || `Column ${c + 1}`;
       headTr.appendChild(th);
     }
-    previewThead.appendChild(headTr);
+    theadEl.appendChild(headTr);
 
     for (let r = 1; r < rows.length; r++) {
       const tr = document.createElement("tr");
@@ -264,8 +265,12 @@
         }
         tr.appendChild(td);
       }
-      previewTbody.appendChild(tr);
+      tbodyEl.appendChild(tr);
     }
+  }
+
+  function renderPreviewTable(preview) {
+    renderRowsIntoTable(preview.rows || [], previewThead, previewTbody);
   }
 
   // ---------------- Conversion & Animations ----------------
@@ -371,7 +376,7 @@
 
         setTimeout(() => {
           stopTelemetryLoop();
-          showCompletionStage(s, `/api/download?job_id=${encodeURIComponent(state.jobId)}`);
+          showCompletionStage(s, `/api/download?job_id=${encodeURIComponent(state.jobId)}`, s.preview_rows);
         }, 260);
       });
 
@@ -393,7 +398,7 @@
     }
   }
 
-  function showCompletionStage(stats, href) {
+  function showCompletionStage(stats, href, outputPreviewRows) {
     switchStage(stageComplete);
 
     precisionCheckSvg.classList.remove("animate");
@@ -410,6 +415,8 @@
     finalSize.textContent = formatBytes(stats.output_size_bytes);
     finalTime.textContent = `${stats.elapsed_seconds}s`;
     finalSheets.textContent = String(stats.sheets_created || 1);
+
+    renderRowsIntoTable(outputPreviewRows || [], verifyThead, verifyTbody);
 
     downloadBtn.href = href;
     downloadBtn.download = outputFilename(state.filename);

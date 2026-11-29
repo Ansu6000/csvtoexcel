@@ -6,7 +6,7 @@ import os
 import re
 import time
 import zipfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Callable, Optional
 
 from .parser import iter_csv_rows
@@ -106,6 +106,7 @@ class ConversionStats:
     elapsed_seconds: float = 0.0
     rows_per_second: float = 0.0
     output_size_bytes: int = 0
+    preview_rows: list[list[str]] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -339,7 +340,7 @@ def convert_csv_to_xlsx(
             )
             fh.close()
 
-        def _format_row(r_num: int, row_vals: list[str], is_header: bool) -> str:
+        def _format_row(r_num: int, row_vals: list[str], is_header: bool, capture_preview: bool = False) -> str:
             nonlocal max_col_seen
             n_cols = min(len(row_vals), EXCEL_MAX_COLS)
             if n_cols > max_col_seen:
@@ -347,10 +348,13 @@ def convert_csv_to_xlsx(
 
             parts = [f'<row r="{r_num}"' + (' ht="24" customHeight="1">' if is_header else ">")]
             style_text = ' s="2"' if is_header else ' s="1"'
+            preview_row: Optional[list[str]] = [] if capture_preview else None
 
             for c_idx in range(n_cols):
                 val = row_vals[c_idx]
                 if not val:
+                    if preview_row is not None and c_idx < 40:
+                        preview_row.append("")
                     continue
 
                 stats.cells_written += 1
@@ -363,6 +367,9 @@ def convert_csv_to_xlsx(
                 if len(val) > EXCEL_MAX_CELL_CHARS:
                     val = val[:EXCEL_MAX_CELL_CHARS]
                     stats.truncated_cells += 1
+
+                if preview_row is not None and c_idx < 40:
+                    preview_row.append(val[:500] + ("…" if len(val) > 500 else ""))
 
                 # Check non-ASCII special UTF-8 characters
                 if not val.isascii():
@@ -386,6 +393,8 @@ def convert_csv_to_xlsx(
                 escaped = _xml_escape(val)
                 parts.append(f'<c r="{col_ref}"{style_text} t="inlineStr"><is><t xml:space="preserve">{escaped}</t></is></c>')
 
+            if preview_row is not None:
+                stats.preview_rows.append(preview_row)
             parts.append("</row>")
             return "".join(parts)
 
@@ -426,7 +435,7 @@ def convert_csv_to_xlsx(
                     chunk.append(_format_row(row_in_sheet, header_row, is_header=True))
 
             row_in_sheet += 1
-            chunk.append(_format_row(row_in_sheet, row, is_header=is_hdr))
+            chunk.append(_format_row(row_in_sheet, row, is_header=is_hdr, capture_preview=len(stats.preview_rows) < 26))
 
             if len(chunk) >= 2000:
                 _flush_chunk(sheet_fh)

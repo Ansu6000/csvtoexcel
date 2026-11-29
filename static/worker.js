@@ -678,6 +678,7 @@ async function convertFileToXlsx(file, profile) {
   await zip.addSmallTextEntry("xl/styles.xml", buildStylesXml());
 
   const sheetNames = [];
+  const outputPreviewRows = [];
   let sheetIdx = 1;
   let rowInSheet = 0;
   let totalRows = 0;
@@ -708,24 +709,35 @@ async function convertFileToXlsx(file, profile) {
     await sheetWriter.close();
   }
 
-  function formatRowXml(rNum, rowVals, isHeader) {
+  function formatRowXml(rNum, rowVals, isHeader, capturePreview) {
     const nCols = Math.min(rowVals.length, EXCEL_MAX_COLS);
     if (nCols > maxColSeen) maxColSeen = nCols;
     const style = isHeader ? ' s="2"' : ' s="1"';
     let xml = isHeader ? `<row r="${rNum}" ht="24" customHeight="1">` : `<row r="${rNum}">`;
+    const previewRow = capturePreview ? [] : null;
 
     for (let c = 0; c < nCols; c++) {
       let val = rowVals[c];
-      if (!val) continue;
+      if (!val) {
+        if (previewRow && c < 40) previewRow.push("");
+        continue;
+      }
       if (profile.mojibake_detected) val = repairMojibakeText(val);
       if (ILLEGAL_XML_RE.test(val)) val = val.replace(ILLEGAL_XML_RE, "");
-      if (!val) continue;
+      if (!val) {
+        if (previewRow && c < 40) previewRow.push("");
+        continue;
+      }
       if (val.length > EXCEL_MAX_CELL_CHARS) val = val.slice(0, EXCEL_MAX_CELL_CHARS);
 
+      if (previewRow && c < 40) {
+        previewRow.push(val.length > 500 ? val.slice(0, 500) + "…" : val);
+      }
       cellsWritten++;
       const ref = colIndexToLetter(c) + rNum;
       xml += `<c r="${ref}"${style} t="inlineStr"><is><t xml:space="preserve">${xmlEscape(val)}</t></is></c>`;
     }
+    if (previewRow) outputPreviewRows.push(previewRow);
     xml += "</row>";
     return xml;
   }
@@ -745,12 +757,12 @@ async function convertFileToXlsx(file, profile) {
       rowInSheet = 0;
       if (headerRow) {
         rowInSheet++;
-        batch.push(formatRowXml(rowInSheet, headerRow, true));
+        batch.push(formatRowXml(rowInSheet, headerRow, true, false));
       }
     }
 
     rowInSheet++;
-    batch.push(formatRowXml(rowInSheet, row, isHdr));
+    batch.push(formatRowXml(rowInSheet, row, isHdr, outputPreviewRows.length < 26));
 
     if (batch.length >= 2500) {
       await flushBatch();
@@ -773,7 +785,7 @@ async function convertFileToXlsx(file, profile) {
   }
 
   if (totalRows === 0) {
-    batch.push(formatRowXml(1, [""], false));
+    batch.push(formatRowXml(1, [""], false, false));
     rowInSheet = 1;
   }
 
@@ -788,6 +800,7 @@ async function convertFileToXlsx(file, profile) {
 
   return {
     blob,
+    previewRows: outputPreviewRows,
     stats: {
       total_rows: totalRows,
       data_rows: dataRows,
@@ -818,8 +831,8 @@ self.onmessage = async (evt) => {
       });
     } else if (msg.type === "convert") {
       if (!activeFile || !activeProfile) throw new Error("No CSV file loaded.");
-      const { blob, stats } = await convertFileToXlsx(activeFile, activeProfile);
-      self.postMessage({ type: "complete", blob, stats });
+      const { blob, stats, previewRows } = await convertFileToXlsx(activeFile, activeProfile);
+      self.postMessage({ type: "complete", blob, stats, previewRows });
     }
   } catch (err) {
     self.postMessage({ type: "error", error: err?.message || String(err) });
