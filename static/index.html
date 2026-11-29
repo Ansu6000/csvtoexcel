@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PureSheet — Exact SQL CSV to Excel</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="surface-wash" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none">
+            <rect width="32" height="32" rx="9" fill="#2563EB" />
+            <path d="M9.5 11.5H22.5M9.5 16H22.5M9.5 20.5H16.5" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" />
+          </svg>
+        </div>
+        <span class="brand-name">PureSheet</span>
+      </div>
+      <span class="brand-subtitle">SQL CSV to Excel &middot; Exact Value Preservation</span>
+    </header>
+
+    <main class="main-stage">
+      <!-- ==================== STAGE 1: DROPZONE ==================== -->
+      <section id="stageUpload" class="stage-panel" aria-label="Select CSV">
+        <div class="intro-block">
+          <h1>Convert SQL CSV exports to exact Excel</h1>
+          <p>
+            Preserves special characters, leading zeros, long IDs, and dates verbatim &mdash; built for extracts up to 1M+ rows.
+          </p>
+        </div>
+
+        <div id="dropzone" class="dropzone-card" tabindex="0" role="button" aria-label="Drop CSV file here or click to select">
+          <input id="fileInput" type="file" accept=".csv,.tsv,.txt,text/csv,text/plain" hidden />
+
+          <div class="drop-icon" aria-hidden="true">
+            <svg viewBox="0 0 48 48" fill="none">
+              <rect x="6" y="6" width="36" height="36" rx="12" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1.5" />
+              <path d="M24 31V17M24 17L18.5 22.5M24 17L29.5 22.5" stroke="#2563EB" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </div>
+
+          <h2>Drop your CSV file here</h2>
+          <p class="drop-sub">Encoding, delimiters, and MySQL escapes are handled automatically.</p>
+
+          <button id="browseBtn" class="btn btn-primary" type="button">Choose CSV File</button>
+
+          <div id="uploadProgressWrap" class="upload-progress-wrap hidden">
+            <div class="upload-progress-meta">
+              <span id="uploadStatusText">Loading file&hellip;</span>
+              <span id="uploadPercentText" class="mono">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="uploadProgressBar" class="progress-fill"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="local-path-card">
+          <button id="toggleLocalPathBtn" class="local-path-toggle" type="button">
+            <span>Open a large file directly by local path (no browser upload)</span>
+            <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <polyline points="6 9 12 15 18 9" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <div id="localPathFormWrap" class="local-path-form hidden">
+            <input id="localPathInput" type="text" placeholder="/path/to/mysql_export.csv" autocomplete="off" />
+            <button id="openLocalBtn" class="btn btn-secondary" type="button">Open</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== STAGE 2: PREVIEW & CONVERT ==================== -->
+      <section id="stageConfigure" class="stage-panel hidden" aria-label="Preview CSV">
+        <div class="workspace-card">
+          <div class="workspace-header">
+            <div class="file-summary">
+              <h2 id="fileNameLabel">export.csv</h2>
+              <p id="fileMetaLabel" class="file-meta">0 MB &middot; 0 rows &middot; 0 columns</p>
+            </div>
+            <div class="workspace-actions">
+              <button id="changeFileBtn" class="btn btn-ghost" type="button">Change File</button>
+              <button id="startConvertBtn" class="btn btn-primary" type="button">
+                <span>Convert to Excel</span>
+                <svg class="btn-arrow" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path d="M4 10H16M11 5L16 10L11 15" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="preview-header-bar">
+            <span>Preview &mdash; first 25 rows (exact output as written to Excel)</span>
+            <span id="autoRepairNote" class="subtle-note hidden">Mojibake encoding normalized</span>
+          </div>
+
+          <div class="preview-table-wrap">
+            <table id="previewTable" class="preview-table">
+              <thead id="previewThead"></thead>
+              <tbody id="previewTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== STAGE 3: CONVERTING ==================== -->
+      <section id="stageConverting" class="stage-panel hidden" aria-label="Converting">
+        <div class="status-card">
+          <!-- Clean architectural start & stream visualizer -->
+          <div class="stream-visualizer" aria-hidden="true">
+            <div class="stream-endpoint">
+              <span class="endpoint-badge">CSV</span>
+            </div>
+            <div class="stream-track">
+              <div class="stream-track-bg"></div>
+              <div id="streamPulseBar" class="stream-track-pulse"></div>
+              <div class="stream-traveler"></div>
+            </div>
+            <div class="stream-endpoint target">
+              <span class="endpoint-badge xlsx">XLSX</span>
+            </div>
+          </div>
+
+          <div class="status-heading">
+            <h2>Converting to Excel</h2>
+            <p id="convertingFileLabel" class="muted-line">Streaming rows verbatim with zero type alteration</p>
+          </div>
+
+          <div class="progress-block">
+            <div class="progress-header">
+              <span id="progressPhaseLabel">Writing workbook stream</span>
+              <span id="centerPercent" class="mono">0%</span>
+            </div>
+            <div class="progress-track lg">
+              <div id="convertProgressBar" class="progress-fill active-glide"></div>
+            </div>
+          </div>
+
+          <div class="telemetry-row">
+            <div class="telemetry-item">
+              <span>Rows</span>
+              <strong id="liveRows" class="mono">0</strong>
+            </div>
+            <div class="telemetry-item">
+              <span>Speed</span>
+              <strong id="liveSpeed" class="mono">0 /s</strong>
+            </div>
+            <div class="telemetry-item">
+              <span>Elapsed</span>
+              <strong id="liveElapsed" class="mono">0.0s</strong>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== STAGE 4: COMPLETE ==================== -->
+      <section id="stageComplete" class="stage-panel hidden" aria-label="Conversion complete">
+        <div class="status-card complete-state">
+          <!-- Understated precision check mark -->
+          <div class="precision-seal" aria-hidden="true">
+            <svg id="precisionCheckSvg" class="precision-check-svg" viewBox="0 0 64 64" fill="none">
+              <circle class="seal-bg" cx="32" cy="32" r="28" fill="#EFF6FF" />
+              <circle class="seal-ring" cx="32" cy="32" r="28" stroke="#2563EB" stroke-width="2" />
+              <path class="seal-tick" d="M21 32.8L28.2 40L43.5 24.5" stroke="#2563EB" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </div>
+
+          <div class="status-heading">
+            <h2>Workbook ready</h2>
+            <p id="completeSummaryLine" class="muted-line">All rows preserved verbatim.</p>
+          </div>
+
+          <div class="summary-strip">
+            <div class="summary-cell">
+              <span>Data Rows</span>
+              <strong id="finalRows" class="mono">0</strong>
+            </div>
+            <div class="summary-cell">
+              <span>Workbook Size</span>
+              <strong id="finalSize" class="mono">0 MB</strong>
+            </div>
+            <div class="summary-cell">
+              <span>Time</span>
+              <strong id="finalTime" class="mono">0.0s</strong>
+            </div>
+            <div class="summary-cell">
+              <span>Sheets</span>
+              <strong id="finalSheets" class="mono">1</strong>
+            </div>
+          </div>
+
+          <div class="complete-actions">
+            <a id="downloadBtn" class="btn btn-primary btn-lg" href="#">Download .xlsx</a>
+            <button id="convertAnotherBtn" class="btn btn-ghost" type="button">Convert Another File</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

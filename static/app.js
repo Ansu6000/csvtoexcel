@@ -1,0 +1,452 @@
+(() => {
+  "use strict";
+
+  const state = {
+    jobId: null,
+    filename: "",
+    profile: null,
+    eventSource: null,
+    animTarget: { rows: 0, speed: 0, pct: 0, elapsed: 0 },
+    animCurrent: { rows: 0, speed: 0, pct: 0 },
+    rafId: null,
+  };
+
+  // Elements
+  const stageUpload = document.getElementById("stageUpload");
+  const stageConfigure = document.getElementById("stageConfigure");
+  const stageConverting = document.getElementById("stageConverting");
+  const stageComplete = document.getElementById("stageComplete");
+
+  const dropzone = document.getElementById("dropzone");
+  const fileInput = document.getElementById("fileInput");
+  const browseBtn = document.getElementById("browseBtn");
+  const uploadProgressWrap = document.getElementById("uploadProgressWrap");
+  const uploadProgressBar = document.getElementById("uploadProgressBar");
+  const uploadStatusText = document.getElementById("uploadStatusText");
+  const uploadPercentText = document.getElementById("uploadPercentText");
+
+  const toggleLocalPathBtn = document.getElementById("toggleLocalPathBtn");
+  const localPathFormWrap = document.getElementById("localPathFormWrap");
+  const localPathInput = document.getElementById("localPathInput");
+  const openLocalBtn = document.getElementById("openLocalBtn");
+
+  const fileNameLabel = document.getElementById("fileNameLabel");
+  const fileMetaLabel = document.getElementById("fileMetaLabel");
+  const autoRepairNote = document.getElementById("autoRepairNote");
+  const changeFileBtn = document.getElementById("changeFileBtn");
+  const startConvertBtn = document.getElementById("startConvertBtn");
+
+  const previewThead = document.getElementById("previewThead");
+  const previewTbody = document.getElementById("previewTbody");
+
+  const streamPulseBar = document.getElementById("streamPulseBar");
+  const convertingFileLabel = document.getElementById("convertingFileLabel");
+  const centerPercent = document.getElementById("centerPercent");
+  const convertProgressBar = document.getElementById("convertProgressBar");
+  const liveRows = document.getElementById("liveRows");
+  const liveSpeed = document.getElementById("liveSpeed");
+  const liveElapsed = document.getElementById("liveElapsed");
+
+  const precisionCheckSvg = document.getElementById("precisionCheckSvg");
+  const completeSummaryLine = document.getElementById("completeSummaryLine");
+  const finalRows = document.getElementById("finalRows");
+  const finalSize = document.getElementById("finalSize");
+  const finalTime = document.getElementById("finalTime");
+  const finalSheets = document.getElementById("finalSheets");
+  const downloadBtn = document.getElementById("downloadBtn");
+  const convertAnotherBtn = document.getElementById("convertAnotherBtn");
+
+  const toastEl = document.getElementById("toast");
+
+  // ---------------- Utilities ----------------
+
+  function showToast(msg, isError = false) {
+    toastEl.textContent = msg;
+    toastEl.classList.toggle("error", isError);
+    toastEl.classList.remove("hidden");
+    clearTimeout(showToast._timer);
+    showToast._timer = setTimeout(() => toastEl.classList.add("hidden"), 4000);
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes || bytes < 1024) return `${bytes || 0} B`;
+    const units = ["KB", "MB", "GB"];
+    let val = bytes / 1024;
+    let u = 0;
+    while (val >= 1024 && u < units.length - 1) {
+      val /= 1024;
+      u += 1;
+    }
+    return `${val.toFixed(val >= 100 ? 0 : 1)} ${units[u]}`;
+  }
+
+  function formatNum(n) {
+    return Math.round(n || 0).toLocaleString("en-US");
+  }
+
+  function switchStage(targetStage) {
+    [stageUpload, stageConfigure, stageConverting, stageComplete].forEach((panel) => {
+      if (panel === targetStage) {
+        panel.classList.remove("hidden");
+        panel.style.animation = "none";
+        void panel.offsetWidth;
+        panel.style.animation = "";
+      } else {
+        panel.classList.add("hidden");
+      }
+    });
+  }
+
+  // ---------------- Intake / Upload / Local Path ----------------
+
+  function uploadFileStream(file) {
+    if (!file) return;
+    uploadProgressWrap.classList.remove("hidden");
+    uploadProgressBar.style.width = "0%";
+    uploadPercentText.textContent = "0%";
+    uploadStatusText.textContent = `Reading ${file.name} (${formatBytes(file.size)})…`;
+
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/upload", true);
+    xhr.setRequestHeader("X-Filename", encodeURIComponent(file.name));
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable) {
+        const pct = Math.round((evt.loaded / evt.total) * 100);
+        uploadProgressBar.style.width = `${pct}%`;
+        uploadPercentText.textContent = `${pct}%`;
+        if (pct === 100) {
+          uploadStatusText.textContent = "Inspecting CSV structure…";
+        }
+      }
+    };
+
+    xhr.onload = () => {
+      uploadProgressWrap.classList.add("hidden");
+      if (xhr.status >= 200 && xhr.status < 300) {
+        const data = JSON.parse(xhr.responseText);
+        hydratePreviewStage(data);
+      } else {
+        let err = "Upload failed.";
+        try {
+          err = JSON.parse(xhr.responseText).error || err;
+        } catch (_) {}
+        showToast(err, true);
+      }
+    };
+
+    xhr.onerror = () => {
+      uploadProgressWrap.classList.add("hidden");
+      showToast("Network error while reading file.", true);
+    };
+
+    xhr.send(file);
+  }
+
+  async function openLocalPath() {
+    const p = localPathInput.value.trim();
+    if (!p) {
+      showToast("Enter a file path first.", true);
+      return;
+    }
+    openLocalBtn.disabled = true;
+    openLocalBtn.textContent = "Opening…";
+    try {
+      const res = await fetch("/api/open-local", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: p }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Unable to open file.");
+      hydratePreviewStage(data);
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      openLocalBtn.disabled = false;
+      openLocalBtn.textContent = "Open";
+    }
+  }
+
+  // ---------------- Preview Stage ----------------
+
+  function hydratePreviewStage(data) {
+    state.jobId = data.job_id;
+    state.filename = data.filename;
+    state.profile = data.profile;
+
+    const p = data.profile;
+    const estRowsStr = p.estimated_rows ? `~${formatNum(p.estimated_rows)} rows` : "Empty";
+    const dialect = p.mysql_escapes ? "MySQL escapes" : p.delimiter_label;
+
+    fileNameLabel.textContent = data.filename;
+    fileMetaLabel.textContent = `${formatBytes(p.file_size_bytes)} · ${estRowsStr} · ${p.sample_columns} columns · ${p.encoding_label} · ${dialect}`;
+    autoRepairNote.classList.toggle("hidden", !p.mojibake_detected);
+
+    renderPreviewTable(data.preview);
+    switchStage(stageConfigure);
+  }
+
+  function renderPreviewTable(preview) {
+    previewThead.innerHTML = "";
+    previewTbody.innerHTML = "";
+
+    const rows = preview.rows || [];
+    if (!rows.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.textContent = "No rows found in file.";
+      tr.appendChild(td);
+      previewTbody.appendChild(tr);
+      return;
+    }
+
+    const colCount = Math.max(...rows.map((r) => r.length));
+
+    const headTr = document.createElement("tr");
+    const numTh = document.createElement("th");
+    numTh.textContent = "#";
+    headTr.appendChild(numTh);
+
+    const headerCells = rows[0];
+    for (let c = 0; c < colCount; c++) {
+      const th = document.createElement("th");
+      th.textContent = headerCells[c] || `Column ${c + 1}`;
+      headTr.appendChild(th);
+    }
+    previewThead.appendChild(headTr);
+
+    for (let r = 1; r < rows.length; r++) {
+      const tr = document.createElement("tr");
+      const rowNumTd = document.createElement("td");
+      rowNumTd.textContent = String(r);
+      rowNumTd.style.color = "#94a3b8";
+      tr.appendChild(rowNumTd);
+
+      const row = rows[r];
+      for (let c = 0; c < colCount; c++) {
+        const td = document.createElement("td");
+        const val = row[c] ?? "";
+        if (val === "") {
+          const emptySpan = document.createElement("span");
+          emptySpan.className = "cell-empty";
+          emptySpan.textContent = "—";
+          td.appendChild(emptySpan);
+        } else {
+          td.textContent = val;
+        }
+        tr.appendChild(td);
+      }
+      previewTbody.appendChild(tr);
+    }
+  }
+
+  // ---------------- Conversion & Refined Animations ----------------
+
+  function resetConvertingVisuals() {
+    state.animTarget = { rows: 0, speed: 0, pct: 0, elapsed: 0 };
+    state.animCurrent = { rows: 0, speed: 0, pct: 0 };
+    streamPulseBar.style.width = "0%";
+    convertProgressBar.style.width = "0%";
+    centerPercent.textContent = "0%";
+    liveRows.textContent = "0";
+    liveSpeed.textContent = "0 /s";
+    liveElapsed.textContent = "0.0s";
+    convertingFileLabel.textContent = `${state.filename} — preserving every character verbatim`;
+  }
+
+  function startTelemetryLoop() {
+    if (state.rafId) cancelAnimationFrame(state.rafId);
+
+    const tick = () => {
+      const lerp = 0.24;
+      state.animCurrent.rows += (state.animTarget.rows - state.animCurrent.rows) * lerp;
+      state.animCurrent.speed += (state.animTarget.speed - state.animCurrent.speed) * lerp;
+      state.animCurrent.pct += (state.animTarget.pct - state.animCurrent.pct) * lerp;
+
+      const pctClamped = Math.min(100, Math.max(0, state.animCurrent.pct * 100));
+      streamPulseBar.style.width = `${pctClamped.toFixed(1)}%`;
+      convertProgressBar.style.width = `${pctClamped.toFixed(1)}%`;
+      centerPercent.textContent = `${Math.round(pctClamped)}%`;
+
+      liveRows.textContent = formatNum(state.animCurrent.rows);
+      liveSpeed.textContent = `${formatNum(state.animCurrent.speed)} /s`;
+      liveElapsed.textContent = `${(state.animTarget.elapsed || 0).toFixed(1)}s`;
+
+      state.rafId = requestAnimationFrame(tick);
+    };
+
+    state.rafId = requestAnimationFrame(tick);
+  }
+
+  function stopTelemetryLoop() {
+    if (state.rafId) {
+      cancelAnimationFrame(state.rafId);
+      state.rafId = null;
+    }
+  }
+
+  async function startConversion() {
+    if (!state.jobId) return;
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
+
+    switchStage(stageConverting);
+    resetConvertingVisuals();
+    startTelemetryLoop();
+
+    // Zero settings: always strict verbatim preservation with auto-detected dialect
+    const payloadOptions = {
+      value_mode: "verbatim",
+      has_header: true,
+      freeze_header: true,
+      auto_filter: true,
+      null_as_empty: true,
+    };
+
+    try {
+      const res = await fetch("/api/convert", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ job_id: state.jobId, options: payloadOptions }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Conversion failed to start.");
+
+      const es = new EventSource(`/api/progress?job_id=${encodeURIComponent(state.jobId)}`);
+      state.eventSource = es;
+
+      es.addEventListener("progress", (evt) => {
+        const snap = JSON.parse(evt.data);
+        const s = snap.stats || {};
+        state.animTarget.rows = s.total_rows || 0;
+        state.animTarget.speed = s.rows_per_second || 0;
+        state.animTarget.pct = snap.progress || 0;
+        state.animTarget.elapsed = s.elapsed_seconds || 0;
+      });
+
+      es.addEventListener("complete", (evt) => {
+        es.close();
+        state.eventSource = null;
+        const snap = JSON.parse(evt.data);
+        const s = snap.stats || {};
+        state.animTarget.rows = s.total_rows || 0;
+        state.animTarget.pct = 1.0;
+        state.animTarget.elapsed = s.elapsed_seconds || 0;
+
+        setTimeout(() => {
+          stopTelemetryLoop();
+          showCompletionStage(s);
+        }, 260);
+      });
+
+      es.addEventListener("error", (evt) => {
+        es.close();
+        state.eventSource = null;
+        stopTelemetryLoop();
+        let msg = "Conversion encountered an error.";
+        try {
+          if (evt.data) msg = JSON.parse(evt.data).error || msg;
+        } catch (_) {}
+        showToast(msg, true);
+        switchStage(stageConfigure);
+      });
+    } catch (err) {
+      stopTelemetryLoop();
+      showToast(err.message, true);
+      switchStage(stageConfigure);
+    }
+  }
+
+  function showCompletionStage(stats) {
+    switchStage(stageComplete);
+
+    // Retrigger precision vector ring & check stroke
+    precisionCheckSvg.classList.remove("animate");
+    void precisionCheckSvg.offsetWidth;
+    precisionCheckSvg.classList.add("animate");
+
+    const splitNote =
+      stats.sheets_created > 1
+        ? ` Split cleanly across ${stats.sheets_created} worksheets.`
+        : "";
+    completeSummaryLine.textContent = `${state.filename} converted verbatim at ${formatNum(stats.rows_per_second)} rows/s.${splitNote}`;
+
+    finalRows.textContent = formatNum(stats.data_rows);
+    finalSize.textContent = formatBytes(stats.output_size_bytes);
+    finalTime.textContent = `${stats.elapsed_seconds}s`;
+    finalSheets.textContent = String(stats.sheets_created || 1);
+
+    downloadBtn.href = `/api/download?job_id=${encodeURIComponent(state.jobId)}`;
+  }
+
+  // ---------------- Event Wiring ----------------
+
+  browseBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    fileInput.click();
+  });
+
+  dropzone.addEventListener("click", () => fileInput.click());
+  dropzone.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      fileInput.click();
+    }
+  });
+
+  fileInput.addEventListener("change", () => {
+    if (fileInput.files && fileInput.files[0]) {
+      uploadFileStream(fileInput.files[0]);
+      fileInput.value = "";
+    }
+  });
+
+  ["dragenter", "dragover"].forEach((evt) => {
+    dropzone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dropzone.classList.add("dragover");
+    });
+  });
+
+  ["dragleave", "drop"].forEach((evt) => {
+    dropzone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dropzone.classList.remove("dragover");
+    });
+  });
+
+  dropzone.addEventListener("drop", (e) => {
+    const files = e.dataTransfer?.files;
+    if (files && files[0]) {
+      uploadFileStream(files[0]);
+    }
+  });
+
+  toggleLocalPathBtn.addEventListener("click", () => {
+    toggleLocalPathBtn.classList.toggle("open");
+    localPathFormWrap.classList.toggle("hidden");
+  });
+
+  openLocalBtn.addEventListener("click", openLocalPath);
+  localPathInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") openLocalPath();
+  });
+
+  changeFileBtn.addEventListener("click", () => {
+    state.jobId = null;
+    switchStage(stageUpload);
+  });
+
+  convertAnotherBtn.addEventListener("click", () => {
+    state.jobId = null;
+    switchStage(stageUpload);
+  });
+
+  startConvertBtn.addEventListener("click", startConversion);
+})();
