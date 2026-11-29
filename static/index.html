@@ -74,27 +74,38 @@
         </div>
       </section>
 
-      <!-- ==================== STAGE 2: PREVIEW & CONVERT ==================== -->
-      <section id="stageConfigure" class="stage-panel hidden" aria-label="Preview CSV">
+      <!-- ==================== STAGE 2: FILE ANALYSIS & CONFIRMATION ==================== -->
+      <section id="stageConfigure" class="stage-panel hidden" aria-label="File analysis and confirmation">
         <div class="workspace-card">
           <div class="workspace-header">
             <div class="file-summary">
               <h2 id="fileNameLabel">export.csv</h2>
-              <p id="fileMetaLabel" class="file-meta">0 MB &middot; 0 rows &middot; 0 columns</p>
+              <p id="fileMetaLabel" class="file-meta">Ready for review</p>
             </div>
-            <div class="workspace-actions">
-              <button id="changeFileBtn" class="btn btn-ghost" type="button">Change File</button>
-              <button id="startConvertBtn" class="btn btn-primary" type="button">
-                <span>Convert to Excel</span>
-                <svg class="btn-arrow" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8">
-                  <path d="M4 10H16M11 5L16 10L11 15" stroke-linecap="round" stroke-linejoin="round" />
-                </svg>
-              </button>
+            <span class="zero-disk-note">In-memory &middot; No files saved</span>
+          </div>
+
+          <div class="analysis-strip">
+            <div class="analysis-cell">
+              <span>Total Rows</span>
+              <strong id="preRows" class="mono">0</strong>
+            </div>
+            <div class="analysis-cell">
+              <span>Total Columns</span>
+              <strong id="preCols" class="mono">0</strong>
+            </div>
+            <div class="analysis-cell">
+              <span>File Size</span>
+              <strong id="preSize" class="mono">0 B</strong>
+            </div>
+            <div class="analysis-cell">
+              <span>Encoding &amp; Dialect</span>
+              <strong id="preFormat">UTF-8</strong>
             </div>
           </div>
 
           <div class="preview-header-bar">
-            <span>Preview &mdash; first 25 rows (exact output as written to Excel)</span>
+            <span>Source Preview &mdash; first 25 rows</span>
             <span id="autoRepairNote" class="subtle-note hidden">Mojibake encoding normalized</span>
           </div>
 
@@ -103,6 +114,19 @@
               <thead id="previewThead"></thead>
               <tbody id="previewTbody"></tbody>
             </table>
+          </div>
+
+          <div class="confirm-footer">
+            <p class="confirm-prompt">Review the file analysis and preview above. Confirm to proceed with exact Excel conversion.</p>
+            <div class="workspace-actions">
+              <button id="changeFileBtn" class="btn btn-ghost" type="button">Cancel</button>
+              <button id="startConvertBtn" class="btn btn-primary" type="button">
+                <span>Confirm &amp; Convert to Excel</span>
+                <svg class="btn-arrow" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path d="M4 10H16M11 5L16 10L11 15" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </button>
+            </div>
           </div>
         </div>
       </section>
@@ -176,8 +200,16 @@
 
           <div class="summary-strip">
             <div class="summary-cell">
-              <span>Data Rows</span>
+              <span>Total Rows</span>
               <strong id="finalRows" class="mono">0</strong>
+            </div>
+            <div class="summary-cell">
+              <span>Total Columns</span>
+              <strong id="finalCols" class="mono">0</strong>
+            </div>
+            <div class="summary-cell">
+              <span>Cells Written</span>
+              <strong id="finalCells" class="mono">0</strong>
             </div>
             <div class="summary-cell">
               <span>Workbook Size</span>

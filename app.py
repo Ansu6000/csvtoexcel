@@ -1,14 +1,13 @@
-"""PureSheet web server: streaming CSV upload, MySQL dialect preview, SSE conversion progress, and XLSX download."""
+"""PureSheet web server: zero-disk in-memory CSV preview, SSE conversion progress, and XLSX download."""
 
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import mimetypes
 import os
 import re
-import shutil
-import tempfile
 import threading
 import time
 import urllib.parse
@@ -17,7 +16,7 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 from converter import (
     ConversionOptions,
@@ -29,23 +28,20 @@ from converter import (
 
 ROOT_DIR = Path(__file__).resolve().parent
 STATIC_DIR = ROOT_DIR / "static"
-JOBS_DIR = Path(tempfile.gettempdir()) / "puresheet_jobs"
 CHUNK_SIZE = 1024 * 1024  # 1 MB streaming chunks
-JOB_TTL_SECONDS = 2 * 60 * 60  # 2 hours
-
-_DATE_LIKE_RE = re.compile(r"^(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}(?:[-/]\d{2,4})?)")
+JOB_TTL_SECONDS = 30 * 60  # 30 minutes in-memory retention
 
 
 @dataclass
 class JobState:
-    """Thread-safe state container for a single uploaded/opened CSV conversion job."""
+    """Thread-safe in-memory state container for an active conversion session."""
 
     job_id: str
     filename: str
-    csv_path: str
-    xlsx_path: str
+    csv_source: Union[str, bytes]
     is_local_ref: bool
     profile: dict
+    xlsx_buffer: Optional[io.BytesIO] = None
     status: str = "ready"  # ready | converting | complete | error
     progress: float = 0.0
     stats: dict = field(default_factory=lambda: ConversionStats().to_dict())
@@ -60,64 +56,30 @@ JOBS_LOCK = threading.Lock()
 
 
 def _cleanup_old_jobs() -> None:
-    """Remove expired temporary job folders and registry entries."""
+    """Evict expired in-memory job buffers."""
     now = time.time()
-    expired_ids: list[str] = []
     with JOBS_LOCK:
-        for jid, job in JOBS.items():
-            if now - job.created_at > JOB_TTL_SECONDS and job.status != "converting":
-                expired_ids.append(jid)
+        expired_ids = [
+            jid
+            for jid, job in JOBS.items()
+            if (now - job.created_at > JOB_TTL_SECONDS) and job.status != "converting"
+        ]
         for jid in expired_ids:
             job = JOBS.pop(jid)
-            job_folder = JOBS_DIR / jid
-            if job_folder.exists():
-                shutil.rmtree(job_folder, ignore_errors=True)
-
-    # Also sweep orphaned folders from previous runs
-    if JOBS_DIR.exists():
-        for entry in JOBS_DIR.iterdir():
-            if entry.is_dir() and (now - entry.stat().st_mtime > JOB_TTL_SECONDS):
-                shutil.rmtree(entry, ignore_errors=True)
-
-
-def _classify_cell_protection(val: str, value_mode: str) -> list[str]:
-    """Identify which Excel data-corruption hazards apply to a cell value."""
-    if not val:
-        return []
-    tags: list[str] = []
-    if not val.isascii():
-        tags.append("utf8")
-    if len(val) > 1 and val[0] == "0" and val.isdigit():
-        tags.append("leading_zero")
-    elif len(val) >= 16 and (val.isdigit() or (val[0] == "-" and val[1:].isdigit())):
-        tags.append("long_id")
-    elif val[0] in ("=", "+", "@") or _DATE_LIKE_RE.match(val):
-        tags.append("date_formula")
-    elif value_mode == "verbatim" and (val != val.strip()):
-        tags.append("whitespace")
-    return tags
+            job.xlsx_buffer = None
+            if isinstance(job.csv_source, bytes):
+                job.csv_source = b""
 
 
 def _build_preview(
-    csv_path: str,
+    csv_source: Union[str, bytes],
     options: ConversionOptions,
-    max_rows: int = 25,
+    max_rows: int = 26,
 ) -> dict:
-    """Read up to max_rows from the CSV and annotate protected cells for preview."""
+    """Read up to max_rows (header + 25 data rows) from CSV without writing to disk."""
     rows: list[list[str]] = []
-    cell_tags: list[list[list[str]]] = []
-    summary = {
-        "utf8": 0,
-        "leading_zero": 0,
-        "long_id": 0,
-        "date_formula": 0,
-        "mysql_escapes": 0,
-        "nulls": 0,
-        "mojibake": 0,
-    }
-
     stream = iter_csv_rows(
-        csv_path,
+        csv_source,
         encoding=options.encoding,
         delimiter=options.delimiter,
         quotechar=options.quotechar,
@@ -126,38 +88,17 @@ def _build_preview(
         repair_mojibake=options.repair_mojibake,
     )
 
-    for idx, (row, metrics) in enumerate(stream):
+    for idx, (row, _) in enumerate(stream):
         if idx >= max_rows:
             break
-        summary["mysql_escapes"] += metrics["escapes"]
-        summary["nulls"] += metrics["nulls"]
-        summary["mojibake"] += metrics["mojibake"]
-
-        # Cap preview cell display length to keep JSON snappy
         display_row = [c[:500] + ("…" if len(c) > 500 else "") for c in row[:40]]
-        row_tags: list[list[str]] = []
-        is_hdr = idx == 0 and options.has_header
-        for cell in display_row:
-            if is_hdr:
-                row_tags.append(["utf8"] if (cell and not cell.isascii()) else [])
-            else:
-                tags = _classify_cell_protection(cell, options.value_mode)
-                for t in tags:
-                    if t in summary:
-                        summary[t] += 1
-                row_tags.append(tags)
         rows.append(display_row)
-        cell_tags.append(row_tags)
 
-    return {
-        "rows": rows,
-        "cell_tags": cell_tags,
-        "summary": summary,
-    }
+    return {"rows": rows}
 
 
 def _options_from_payload(payload: dict, profile: dict) -> ConversionOptions:
-    """Merge user option overrides with detected CSV profile defaults."""
+    """Merge option overrides with detected CSV profile defaults."""
     delim = payload.get("delimiter", profile.get("delimiter", ","))
     if delim == "\\t" or delim == "tab":
         delim = "\t"
@@ -177,7 +118,7 @@ def _options_from_payload(payload: dict, profile: dict) -> ConversionOptions:
 
 
 def _run_conversion_worker(job: JobState, options: ConversionOptions) -> None:
-    """Background worker that executes conversion and wakes SSE listeners."""
+    """Background worker that converts purely in-memory and wakes SSE listeners."""
 
     def on_progress(stats: ConversionStats, pct: float) -> None:
         with job.condition:
@@ -186,13 +127,16 @@ def _run_conversion_worker(job: JobState, options: ConversionOptions) -> None:
             job.condition.notify_all()
 
     try:
+        out_buf = io.BytesIO()
         final_stats = convert_csv_to_xlsx(
-            csv_path=job.csv_path,
-            xlsx_path=job.xlsx_path,
+            csv_source=job.csv_source,
+            xlsx_target=out_buf,
             options=options,
             progress_callback=on_progress,
         )
+        out_buf.seek(0)
         with job.condition:
+            job.xlsx_buffer = out_buf
             job.stats = final_stats.to_dict()
             job.progress = 1.0
             job.status = "complete"
@@ -205,12 +149,11 @@ def _run_conversion_worker(job: JobState, options: ConversionOptions) -> None:
 
 
 class PureSheetHandler(BaseHTTPRequestHandler):
-    """HTTP handler serving the UI and streaming conversion APIs."""
+    """HTTP handler serving the UI and zero-disk in-memory conversion APIs."""
 
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args) -> None:
-        # Keep terminal clean unless debugging
         pass
 
     def _send_json(self, data: dict, status: int = HTTPStatus.OK) -> None:
@@ -256,16 +199,21 @@ class PureSheetHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _create_job_and_respond(self, filename: str, csv_path: str, xlsx_path: str, is_local_ref: bool, job_id: str) -> None:
-        profile = detect_csv_profile(csv_path).to_dict()
+    def _create_job_and_respond(
+        self,
+        filename: str,
+        csv_source: Union[str, bytes],
+        is_local_ref: bool,
+        job_id: str,
+    ) -> None:
+        profile = detect_csv_profile(csv_source).to_dict()
         options = _options_from_payload({}, profile)
-        preview = _build_preview(csv_path, options)
+        preview = _build_preview(csv_source, options)
 
         job = JobState(
             job_id=job_id,
             filename=filename,
-            csv_path=csv_path,
-            xlsx_path=xlsx_path,
+            csv_source=csv_source,
             is_local_ref=is_local_ref,
             profile=profile,
         )
@@ -369,7 +317,7 @@ class PureSheetHandler(BaseHTTPRequestHandler):
             job_id = query.get("job_id", [""])[0]
             with JOBS_LOCK:
                 job = JOBS.get(job_id)
-            if not job or job.status != "complete" or not os.path.isfile(job.xlsx_path):
+            if not job or job.status != "complete" or job.xlsx_buffer is None:
                 self._send_json({"error": "Converted workbook not ready"}, HTTPStatus.NOT_FOUND)
                 return
 
@@ -377,7 +325,9 @@ class PureSheetHandler(BaseHTTPRequestHandler):
             safe_stem = re.sub(r'["\\\r\n]', "_", stem)
             out_name = f"{safe_stem}_lossless.xlsx"
             encoded_name = urllib.parse.quote(out_name)
-            file_size = os.path.getsize(job.xlsx_path)
+
+            raw_view = job.xlsx_buffer.getbuffer()
+            file_size = raw_view.nbytes
 
             self.send_response(HTTPStatus.OK)
             self.send_header(
@@ -392,12 +342,12 @@ class PureSheetHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
             try:
-                with open(job.xlsx_path, "rb") as f:
-                    while True:
-                        buf = f.read(CHUNK_SIZE)
-                        if not buf:
-                            break
-                        self.wfile.write(buf)
+                job.xlsx_buffer.seek(0)
+                while True:
+                    buf = job.xlsx_buffer.read(CHUNK_SIZE)
+                    if not buf:
+                        break
+                    self.wfile.write(buf)
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -419,28 +369,19 @@ class PureSheetHandler(BaseHTTPRequestHandler):
             raw_name = self.headers.get("X-Filename", "mysql_export.csv")
             filename = Path(urllib.parse.unquote(raw_name)).name or "mysql_export.csv"
             job_id = uuid.uuid4().hex[:12]
-            job_dir = JOBS_DIR / job_id
-            job_dir.mkdir(parents=True, exist_ok=True)
-            csv_path = str(job_dir / "input.csv")
-            xlsx_path = str(job_dir / "output.xlsx")
 
-            # Stream raw body in 1MB chunks directly to disk (constant memory)
+            # Read directly into memory without writing any file to disk
+            buf = io.BytesIO()
             remaining = content_length
-            try:
-                with open(csv_path, "wb") as out_f:
-                    while remaining > 0:
-                        to_read = min(CHUNK_SIZE, remaining)
-                        chunk = self.rfile.read(to_read)
-                        if not chunk:
-                            break
-                        out_f.write(chunk)
-                        remaining -= len(chunk)
-            except Exception as exc:
-                shutil.rmtree(job_dir, ignore_errors=True)
-                self._send_json({"error": f"Upload failed: {exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
-                return
+            while remaining > 0:
+                to_read = min(CHUNK_SIZE, remaining)
+                chunk = self.rfile.read(to_read)
+                if not chunk:
+                    break
+                buf.write(chunk)
+                remaining -= len(chunk)
 
-            self._create_job_and_respond(filename, csv_path, xlsx_path, is_local_ref=False, job_id=job_id)
+            self._create_job_and_respond(filename, buf.getvalue(), is_local_ref=False, job_id=job_id)
             return
 
         if path == "/api/open-local":
@@ -452,54 +393,8 @@ class PureSheetHandler(BaseHTTPRequestHandler):
                 return
 
             job_id = uuid.uuid4().hex[:12]
-            job_dir = JOBS_DIR / job_id
-            job_dir.mkdir(parents=True, exist_ok=True)
-            xlsx_path = str(job_dir / "output.xlsx")
             filename = Path(local_path).name
-
-            self._create_job_and_respond(filename, local_path, xlsx_path, is_local_ref=True, job_id=job_id)
-            return
-
-        if path == "/api/generate-demo":
-            _cleanup_old_jobs()
-            body = self._read_json_body()
-            rows_count = min(max(int(body.get("rows", 25000)), 50), 1000000)
-
-            job_id = uuid.uuid4().hex[:12]
-            job_dir = JOBS_DIR / job_id
-            job_dir.mkdir(parents=True, exist_ok=True)
-            csv_path = str(job_dir / "mysql_tricky_extract.csv")
-            xlsx_path = str(job_dir / "output.xlsx")
-
-            sample_records = [
-                '10001,"00421","987654321098765432","2026-11-29 09:51:00","03-04","Café Crème — ₹1,299.50","=SUM(A1:A2) & +91-9876543210","Quoted \\"MySQL\\"\\\\path\\nLine2",\\N,"Tokyo 東京 🇯🇵"',
-                '10002,"00009","1122334455667788990","2026-11-28 18:04:11","1/2","Naïve Résumé €450","@admin_handle","  leading & trailing spaces  ","active","München ✨"',
-                '10003,"07001","445566778899001122","2026-10-12 07:15:33","10-12","Srinagar — शिमला","12.50","Line with \\t tab escape",\\N,"São Paulo 🚀"',
-            ]
-            header = "order_id,postal_zip,snowflake_txn_id,created_at,batch_code,description_utf8,raw_amount_or_tag,notes_mysql_escaped,deleted_at,city_locale\n"
-
-            with open(csv_path, "w", encoding="utf-8", newline="") as f:
-                f.write(header)
-                batch: list[str] = []
-                for idx in range(rows_count):
-                    base = sample_records[idx % len(sample_records)]
-                    if idx >= 3:
-                        # Vary leading ID quickly
-                        base = f"{10001 + idx}," + base.split(",", 1)[1]
-                    batch.append(base + "\n")
-                    if len(batch) >= 5000:
-                        f.writelines(batch)
-                        batch.clear()
-                if batch:
-                    f.writelines(batch)
-
-            self._create_job_and_respond(
-                f"mysql_extract_{rows_count}_rows.csv",
-                csv_path,
-                xlsx_path,
-                is_local_ref=False,
-                job_id=job_id,
-            )
+            self._create_job_and_respond(filename, local_path, is_local_ref=True, job_id=job_id)
             return
 
         if path == "/api/preview":
@@ -512,7 +407,7 @@ class PureSheetHandler(BaseHTTPRequestHandler):
                 return
 
             options = _options_from_payload(body.get("options", {}), job.profile)
-            preview = _build_preview(job.csv_path, options)
+            preview = _build_preview(job.csv_source, options)
             self._send_json({"preview": preview})
             return
 
@@ -532,6 +427,7 @@ class PureSheetHandler(BaseHTTPRequestHandler):
                 job.status = "converting"
                 job.progress = 0.0
                 job.error = None
+                job.xlsx_buffer = None
                 job.stats = ConversionStats().to_dict()
 
             options = _options_from_payload(body.get("options", {}), job.profile)
@@ -544,6 +440,18 @@ class PureSheetHandler(BaseHTTPRequestHandler):
             self._send_json({"job_id": job_id, "status": "converting"})
             return
 
+        if path == "/api/clear":
+            body = self._read_json_body()
+            job_id = body.get("job_id", "")
+            with JOBS_LOCK:
+                job = JOBS.pop(job_id, None)
+            if job:
+                job.xlsx_buffer = None
+                if isinstance(job.csv_source, bytes):
+                    job.csv_source = b""
+            self._send_json({"ok": True})
+            return
+
         self.send_error(HTTPStatus.NOT_FOUND, "Not found")
 
 
@@ -553,12 +461,11 @@ class ReuseThreadingHTTPServer(ThreadingHTTPServer):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="PureSheet — Lossless MySQL CSV to Excel Studio")
+    parser = argparse.ArgumentParser(description="PureSheet — Exact SQL CSV to Excel Studio")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8765")), help="Port (default: 8765)")
     args = parser.parse_args()
 
-    JOBS_DIR.mkdir(parents=True, exist_ok=True)
     server = ReuseThreadingHTTPServer((args.host, args.port), PureSheetHandler)
     print(f"PureSheet running at http://{args.host}:{args.port}")
     try:

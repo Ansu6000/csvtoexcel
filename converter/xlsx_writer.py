@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import os
 import re
 import time
 import zipfile
 from dataclasses import asdict, dataclass, field
-from typing import Callable, Optional
+from typing import Callable, Optional, Union
 
 from .parser import iter_csv_rows
 
@@ -253,18 +254,21 @@ def _build_sheet_footer_xml(max_col: int, last_row: int, auto_filter: bool) -> b
 
 
 def convert_csv_to_xlsx(
-    csv_path: str,
-    xlsx_path: str,
+    csv_source: Union[str, bytes],
+    xlsx_target: Union[str, io.BytesIO],
     options: ConversionOptions,
     progress_callback: Optional[Callable[[ConversionStats, float], None]] = None,
 ) -> ConversionStats:
-    """Convert a CSV extract to a lossless .xlsx workbook using constant-memory streaming.
+    """Convert a CSV extract (file path or bytes) to a lossless .xlsx workbook (file path or BytesIO).
 
     Splits cleanly across multiple sheets if data exceeds 1,048,575 data rows.
     """
     t_start = time.perf_counter()
     stats = ConversionStats()
-    file_size = max(1, os.path.getsize(csv_path))
+    file_size = max(
+        1,
+        len(csv_source) if isinstance(csv_source, (bytes, bytearray)) else os.path.getsize(csv_source),
+    )
 
     # First quick sample pass (first 300 rows) to determine optimal column widths
     # and average serialized row byte density without delaying 1M-row streaming.
@@ -273,7 +277,7 @@ def convert_csv_to_xlsx(
     sample_row_bytes_total = 0
     sample_row_count = 0
     sample_iter = iter_csv_rows(
-        csv_path,
+        csv_source,
         encoding=options.encoding,
         delimiter=options.delimiter,
         quotechar=options.quotechar,
@@ -308,7 +312,7 @@ def convert_csv_to_xlsx(
     )
 
     # Stream directly into zip archive
-    with zipfile.ZipFile(xlsx_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+    with zipfile.ZipFile(xlsx_target, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
         zf.writestr("_rels/.rels", _build_root_rels_xml())
         zf.writestr("xl/styles.xml", _build_styles_xml())
 
@@ -402,7 +406,7 @@ def convert_csv_to_xlsx(
         max_rows_this_sheet = EXCEL_MAX_ROWS_PER_SHEET
 
         row_stream = iter_csv_rows(
-            csv_path,
+            csv_source,
             encoding=options.encoding,
             delimiter=options.delimiter,
             quotechar=options.quotechar,
@@ -464,7 +468,10 @@ def convert_csv_to_xlsx(
     elapsed_total = max(0.001, time.perf_counter() - t_start)
     stats.elapsed_seconds = round(elapsed_total, 2)
     stats.rows_per_second = round(stats.total_rows / elapsed_total, 1)
-    stats.output_size_bytes = os.path.getsize(xlsx_path)
+    if isinstance(xlsx_target, io.BytesIO):
+        stats.output_size_bytes = xlsx_target.getbuffer().nbytes
+    else:
+        stats.output_size_bytes = os.path.getsize(xlsx_target)
 
     if progress_callback:
         progress_callback(stats, 1.0)

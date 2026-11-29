@@ -344,6 +344,88 @@ async function* streamCsvRows(file, profile) {
   }
 }
 
+async function countExactRecordsFast(file, encoding, mysqlEscapes) {
+  if (file.size === 0) return 0;
+  // For UTF-16, stream decoded lines directly
+  if (encoding === "utf-16le" || encoding === "utf-16be") {
+    let cnt = 0;
+    const decoder = new TextDecoder(encoding);
+    let offset = 2;
+    let carry = "";
+    let pending = "";
+    let inQ = false;
+    while (offset < file.size) {
+      const buf = await file.slice(offset, offset + READ_CHUNK_BYTES).arrayBuffer();
+      offset += buf.byteLength;
+      const chunk = carry + decoder.decode(buf, { stream: offset < file.size });
+      let start = 0;
+      for (let i = 0; i < chunk.length; i++) {
+        if (chunk.charCodeAt(i) === 10) {
+          const line = chunk.slice(start, i + 1);
+          start = i + 1;
+          if (inQ) {
+            pending += line;
+            inQ = hasOpenQuote(pending, mysqlEscapes);
+            if (!inQ) {
+              cnt++;
+              pending = "";
+            }
+          } else if (hasOpenQuote(line, mysqlEscapes)) {
+            pending = line;
+            inQ = true;
+          } else {
+            cnt++;
+          }
+        }
+      }
+      carry = chunk.slice(start);
+    }
+    if ((pending + carry).length > 0) cnt++;
+    return cnt;
+  }
+
+  // Fast byte-level quote-aware newline scan for UTF-8 / Windows-1252
+  let offset = 0;
+  let inQuotes = false;
+  let count = 0;
+  let lastByte = 10;
+  let escapeNext = false;
+
+  while (offset < file.size) {
+    const buf = await file.slice(offset, offset + READ_CHUNK_BYTES).arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    offset += bytes.byteLength;
+    if (bytes.length === 0) break;
+    lastByte = bytes[bytes.length - 1];
+
+    if (!inQuotes && !escapeNext && bytes.indexOf(34) === -1 && (!mysqlEscapes || bytes.indexOf(92) === -1)) {
+      let idx = -1;
+      while ((idx = bytes.indexOf(10, idx + 1)) !== -1) {
+        count++;
+      }
+    } else {
+      for (let i = 0; i < bytes.length; i++) {
+        const b = bytes[i];
+        if (escapeNext) {
+          escapeNext = false;
+          continue;
+        }
+        if (mysqlEscapes && b === 92) {
+          escapeNext = true;
+          continue;
+        }
+        if (b === 34) {
+          inQuotes = !inQuotes;
+        } else if (b === 10 && !inQuotes) {
+          count++;
+        }
+      }
+    }
+  }
+  if (lastByte !== 10) count++;
+  return count;
+}
+
 async function inspectFile(file) {
   const sampleBuf = await file.slice(0, Math.min(SAMPLE_BYTES, file.size)).arrayBuffer();
   const rawBytes = new Uint8Array(sampleBuf);
@@ -358,14 +440,6 @@ async function inspectFile(file) {
   const hasRfcDoubleQuotes = sniffText.indexOf('""') !== -1;
   const mysqlEscapes = hasNullTokens || (hasBackslashEscapes && !hasRfcDoubleQuotes);
 
-  const sampleLines = Math.max(1, (encInfo.text.match(/\n/g) || []).length);
-  const estimatedRows =
-    rawBytes.length > 0 && file.size > 0
-      ? file.size <= rawBytes.length
-        ? sampleLines
-        : Math.max(1, Math.round(file.size / (rawBytes.length / sampleLines)))
-      : 0;
-
   const profile = {
     encoding: encInfo.encoding,
     encoding_label: encInfo.label,
@@ -376,20 +450,30 @@ async function inspectFile(file) {
     mysqlEscapes,
     mysql_escapes: mysqlEscapes,
     file_size_bytes: file.size,
-    estimated_rows: estimatedRows,
+    estimated_rows: 0,
+    total_rows: 0,
+    data_rows: 0,
     sample_columns: delimInfo.cols,
   };
 
-  // Collect first 25 preview rows
+  // Collect first 26 preview rows (header + 25 data rows) & exact column count
   const previewRows = [];
+  let maxCols = delimInfo.cols;
   for await (const { row } of streamCsvRows(file, profile)) {
+    if (row.length > maxCols) maxCols = row.length;
     const displayRow = row.slice(0, 40).map((c) => {
       const clean = mojibakeDetected ? repairMojibakeText(c) : c;
       return clean.length > 500 ? clean.slice(0, 500) + "…" : clean;
     });
     previewRows.push(displayRow);
-    if (previewRows.length >= 25) break;
+    if (previewRows.length >= 26) break;
   }
+
+  const exactTotalRows = await countExactRecordsFast(file, encInfo.encoding, mysqlEscapes);
+  profile.total_rows = exactTotalRows;
+  profile.data_rows = Math.max(0, exactTotalRows - 1);
+  profile.estimated_rows = exactTotalRows;
+  profile.sample_columns = maxCols;
 
   return { profile, preview: { rows: previewRows } };
 }
@@ -804,6 +888,7 @@ async function convertFileToXlsx(file, profile) {
     stats: {
       total_rows: totalRows,
       data_rows: dataRows,
+      columns: maxColSeen,
       cells_written: cellsWritten,
       sheets_created: sheetNames.length,
       elapsed_seconds: Number(elapsedTotal.toFixed(2)),

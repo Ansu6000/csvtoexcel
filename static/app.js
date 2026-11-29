@@ -36,6 +36,10 @@
 
   const fileNameLabel = document.getElementById("fileNameLabel");
   const fileMetaLabel = document.getElementById("fileMetaLabel");
+  const preRows = document.getElementById("preRows");
+  const preCols = document.getElementById("preCols");
+  const preSize = document.getElementById("preSize");
+  const preFormat = document.getElementById("preFormat");
   const autoRepairNote = document.getElementById("autoRepairNote");
   const changeFileBtn = document.getElementById("changeFileBtn");
   const startConvertBtn = document.getElementById("startConvertBtn");
@@ -54,6 +58,8 @@
   const precisionCheckSvg = document.getElementById("precisionCheckSvg");
   const completeSummaryLine = document.getElementById("completeSummaryLine");
   const finalRows = document.getElementById("finalRows");
+  const finalCols = document.getElementById("finalCols");
+  const finalCells = document.getElementById("finalCells");
   const finalSize = document.getElementById("finalSize");
   const finalTime = document.getElementById("finalTime");
   const finalSheets = document.getElementById("finalSheets");
@@ -205,11 +211,15 @@
     state.profile = data.profile;
 
     const p = data.profile;
-    const estRowsStr = p.estimated_rows ? `~${formatNum(p.estimated_rows)} rows` : "Empty";
+    const totalDataRows = p.data_rows ?? Math.max(0, (p.estimated_rows || 0) - 1);
     const dialect = p.mysql_escapes ? "MySQL escapes" : p.delimiter_label;
 
     fileNameLabel.textContent = data.filename;
-    fileMetaLabel.textContent = `${formatBytes(p.file_size_bytes)} · ${estRowsStr} · ${p.sample_columns} columns · ${p.encoding_label} · ${dialect}`;
+    fileMetaLabel.textContent = `Pre-conversion file analysis complete · ${p.encoding_label}`;
+    preRows.textContent = formatNum(totalDataRows);
+    preCols.textContent = formatNum(p.sample_columns || 0);
+    preSize.textContent = formatBytes(p.file_size_bytes);
+    preFormat.textContent = `${p.encoding_label} · ${dialect}`;
     autoRepairNote.classList.toggle("hidden", !p.mojibake_detected);
 
     renderPreviewTable(data.preview);
@@ -412,6 +422,8 @@
     completeSummaryLine.textContent = `${state.filename} converted verbatim at ${formatNum(stats.rows_per_second)} rows/s.${splitNote}`;
 
     finalRows.textContent = formatNum(stats.data_rows);
+    finalCols.textContent = formatNum(stats.columns || state.profile?.sample_columns || 0);
+    finalCells.textContent = formatNum(stats.cells_written || 0);
     finalSize.textContent = formatBytes(stats.output_size_bytes);
     finalTime.textContent = `${stats.elapsed_seconds}s`;
     finalSheets.textContent = String(stats.sheets_created || 1);
@@ -477,15 +489,24 @@
     if (e.key === "Enter") openLocalPath();
   });
 
-  changeFileBtn.addEventListener("click", () => {
+  function clearSession() {
+    if (state.downloadUrl) {
+      URL.revokeObjectURL(state.downloadUrl);
+      state.downloadUrl = null;
+    }
+    if (state.mode === "server" && state.jobId) {
+      fetch("/api/clear", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ job_id: state.jobId }),
+      }).catch(() => {});
+    }
     state.jobId = null;
     switchStage(stageUpload);
-  });
+  }
 
-  convertAnotherBtn.addEventListener("click", () => {
-    state.jobId = null;
-    switchStage(stageUpload);
-  });
+  changeFileBtn.addEventListener("click", clearSession);
+  convertAnotherBtn.addEventListener("click", clearSession);
 
   startConvertBtn.addEventListener("click", startConversion);
 })();

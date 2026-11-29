@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import csv
 import io
-from typing import Iterator, Optional
+from contextlib import contextmanager
+from typing import Iterator, Optional, Union
 
 from .detector import repair_mojibake_text
 
@@ -159,8 +160,31 @@ def _parse_mysql_record(
     return (fields, escape_count, null_count)
 
 
+@contextmanager
+def _open_csv_text_stream(source: Union[str, bytes], encoding: str, mysql_escapes: bool):
+    """Open either a filesystem CSV path or raw bytes as a streaming text reader."""
+    newline_arg = "" if not mysql_escapes else None
+    if isinstance(source, (bytes, bytearray)):
+        raw_buf = io.BytesIO(source)
+        wrapper = io.TextIOWrapper(raw_buf, encoding=encoding, errors="replace", newline=newline_arg)
+        try:
+            yield wrapper
+        finally:
+            wrapper.detach()
+    else:
+        with open(
+            source,
+            mode="r",
+            encoding=encoding,
+            errors="replace",
+            newline=newline_arg,
+            buffering=4 * 1024 * 1024,
+        ) as fh:
+            yield fh
+
+
 def iter_csv_rows(
-    file_path: str,
+    source: Union[str, bytes],
     *,
     encoding: str = "utf-8",
     delimiter: str = ",",
@@ -169,7 +193,7 @@ def iter_csv_rows(
     null_as_empty: bool = True,
     repair_mojibake: bool = False,
 ) -> Iterator[tuple[list[str], dict[str, int]]]:
-    """Stream parsed rows from a CSV file with constant memory.
+    """Stream parsed rows from a CSV path or bytes buffer with constant memory.
 
     Yields (row_values, row_metrics) where row_metrics tracks decoded escapes,
     NULL tokens, and mojibake repairs for live telemetry.
@@ -177,14 +201,7 @@ def iter_csv_rows(
     # Increase field size limit for huge MySQL TEXT/LONGTEXT blobs
     csv.field_size_limit(10 * 1024 * 1024)
 
-    with open(
-        file_path,
-        mode="r",
-        encoding=encoding,
-        errors="replace",
-        newline="" if not mysql_escapes else None,
-        buffering=4 * 1024 * 1024,
-    ) as fh:
+    with _open_csv_text_stream(source, encoding=encoding, mysql_escapes=mysql_escapes) as fh:
         if not mysql_escapes:
             reader = csv.reader(fh, delimiter=delimiter, quotechar=quotechar, doublequote=True)
             for row in reader:

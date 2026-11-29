@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import codecs
+import io
 import os
 import re
 from dataclasses import asdict, dataclass
-from typing import Optional
+from typing import Optional, Union
 
 from charset_normalizer import from_bytes
 
@@ -240,11 +241,62 @@ def _detect_mojibake(sample_text: str) -> bool:
     return len(after_matches) < len(matches)
 
 
-def detect_csv_profile(file_path: str) -> DetectionResult:
-    """Inspect the first 256 KB of a CSV file to build an exact conversion profile."""
-    file_size = os.path.getsize(file_path)
-    with open(file_path, "rb") as f:
-        raw = f.read(SAMPLE_SIZE_BYTES)
+def _count_exact_csv_rows(source: Union[str, bytes], quotechar: str, mysql_escapes: bool) -> int:
+    """Count exact logical CSV records in a fast streaming binary pass."""
+    q_byte = ord(quotechar)
+    bs_byte = ord("\\")
+    nl_byte = 10
+    in_quotes = False
+    count = 0
+    last_byte = nl_byte
+    any_bytes = False
+
+    def _scan_chunk(chunk: bytes) -> None:
+        nonlocal in_quotes, count, last_byte, any_bytes
+        if not chunk:
+            return
+        any_bytes = True
+        last_byte = chunk[-1]
+        if q_byte not in chunk and (not mysql_escapes or bs_byte not in chunk) and not in_quotes:
+            count += chunk.count(nl_byte)
+            return
+        i = 0
+        n = len(chunk)
+        while i < n:
+            b = chunk[i]
+            if mysql_escapes and b == bs_byte:
+                i += 2
+                continue
+            if b == q_byte:
+                in_quotes = not in_quotes
+            elif b == nl_byte and not in_quotes:
+                count += 1
+            i += 1
+
+    if isinstance(source, (bytes, bytearray)):
+        _scan_chunk(bytes(source))
+    else:
+        with open(source, "rb") as f:
+            while True:
+                buf = f.read(4 * 1024 * 1024)
+                if not buf:
+                    break
+                _scan_chunk(buf)
+
+    if any_bytes and last_byte != nl_byte:
+        count += 1
+    return count
+
+
+def detect_csv_profile(source: Union[str, bytes]) -> DetectionResult:
+    """Inspect a CSV file path or raw bytes to build an exact conversion profile."""
+    if isinstance(source, (bytes, bytearray)):
+        file_size = len(source)
+        raw = bytes(source[:SAMPLE_SIZE_BYTES])
+    else:
+        file_size = os.path.getsize(source)
+        with open(source, "rb") as f:
+            raw = f.read(SAMPLE_SIZE_BYTES)
 
     codec, enc_label, has_bom, sample_text = _detect_encoding(raw)
     mojibake_detected = _detect_mojibake(sample_text)
@@ -264,18 +316,16 @@ def detect_csv_profile(file_path: str) -> DetectionResult:
     else:
         line_ending = "LF (\\n)"
 
-    # Estimate total rows from sample line density (only newline outside quotes approx)
-    sample_lines = sample_text.count("\n")
-    if sample_lines == 0 and sample_text:
-        sample_lines = 1
-    if len(raw) > 0 and file_size > 0:
-        if file_size <= len(raw):
-            estimated_rows = sample_lines
+    # Count exact logical records cleanly in streaming pass (skip for UTF-16 byte scan, use line count)
+    if "utf-16" in codec or "utf-32" in codec:
+        if isinstance(source, (bytes, bytearray)):
+            decoded_all = bytes(source).decode(codec, errors="replace")
+            estimated_rows = len(decoded_all.splitlines())
         else:
-            avg_bytes_per_line = len(raw) / max(1, sample_lines)
-            estimated_rows = max(1, int(file_size / avg_bytes_per_line))
+            with open(source, "r", encoding=codec, errors="replace") as tf:
+                estimated_rows = sum(1 for _ in tf)
     else:
-        estimated_rows = 0
+        estimated_rows = _count_exact_csv_rows(source, '"', mysql_escapes)
 
     return DetectionResult(
         encoding=codec,
