@@ -243,6 +243,12 @@ class PureSheetHandler(BaseHTTPRequestHandler):
         elif target.suffix == ".html":
             mime = "text/html; charset=utf-8"
         data = target.read_bytes()
+        if clean_rel == "index.html":
+            data = data.replace(
+                b"</head>",
+                b'<meta name="puresheet-local" content="1" />\n</head>',
+                1,
+            )
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", mime or "application/octet-stream")
         self.send_header("Content-Length", str(len(data)))
@@ -282,6 +288,10 @@ class PureSheetHandler(BaseHTTPRequestHandler):
 
         if path == "/":
             self._serve_static_file("index.html")
+            return
+
+        if path in ("/styles.css", "/app.js", "/worker.js"):
+            self._serve_static_file(path.lstrip("/"))
             return
 
         if path.startswith("/static/"):

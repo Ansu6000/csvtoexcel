@@ -2,9 +2,12 @@
   "use strict";
 
   const state = {
+    mode: "worker", // "worker" (Vercel / browser) | "server" (local path via app.py)
     jobId: null,
     filename: "",
     profile: null,
+    worker: null,
+    downloadUrl: null,
     eventSource: null,
     animTarget: { rows: 0, speed: 0, pct: 0, elapsed: 0 },
     animCurrent: { rows: 0, speed: 0, pct: 0 },
@@ -25,6 +28,7 @@
   const uploadStatusText = document.getElementById("uploadStatusText");
   const uploadPercentText = document.getElementById("uploadPercentText");
 
+  const localPathCard = document.getElementById("localPathCard");
   const toggleLocalPathBtn = document.getElementById("toggleLocalPathBtn");
   const localPathFormWrap = document.getElementById("localPathFormWrap");
   const localPathInput = document.getElementById("localPathInput");
@@ -58,6 +62,54 @@
 
   const toastEl = document.getElementById("toast");
 
+  // Reveal local-path mode only when served by the local Python server (never on static Vercel)
+  if (document.querySelector('meta[name="puresheet-local"]') && localPathCard) {
+    localPathCard.classList.remove("hidden");
+  }
+
+  function ensureWorker() {
+    if (state.worker) return state.worker;
+    const worker = new Worker("worker.js");
+    worker.onmessage = (evt) => {
+      const msg = evt.data;
+      if (msg.type === "inspected") {
+        uploadProgressWrap.classList.add("hidden");
+        hydratePreviewStage(msg);
+      } else if (msg.type === "progress") {
+        const s = msg.stats || {};
+        state.animTarget.rows = s.total_rows || 0;
+        state.animTarget.speed = s.rows_per_second || 0;
+        state.animTarget.pct = msg.progress || 0;
+        state.animTarget.elapsed = s.elapsed_seconds || 0;
+      } else if (msg.type === "complete") {
+        const s = msg.stats || {};
+        state.animTarget.rows = s.total_rows || 0;
+        state.animTarget.pct = 1.0;
+        state.animTarget.elapsed = s.elapsed_seconds || 0;
+        if (state.downloadUrl) URL.revokeObjectURL(state.downloadUrl);
+        state.downloadUrl = URL.createObjectURL(msg.blob);
+        setTimeout(() => {
+          stopTelemetryLoop();
+          showCompletionStage(s, state.downloadUrl);
+        }, 260);
+      } else if (msg.type === "error") {
+        uploadProgressWrap.classList.add("hidden");
+        stopTelemetryLoop();
+        showToast(msg.error || "Conversion failed.", true);
+        if (stageConverting && !stageConverting.classList.contains("hidden")) {
+          switchStage(stageConfigure);
+        }
+      }
+    };
+    worker.onerror = (err) => {
+      uploadProgressWrap.classList.add("hidden");
+      stopTelemetryLoop();
+      showToast(err.message || "Worker error.", true);
+    };
+    state.worker = worker;
+    return worker;
+  }
+
   // ---------------- Utilities ----------------
 
   function showToast(msg, isError = false) {
@@ -84,6 +136,11 @@
     return Math.round(n || 0).toLocaleString("en-US");
   }
 
+  function outputFilename(csvName) {
+    const stem = (csvName || "export").replace(/\.[^.]+$/, "") || "export";
+    return `${stem}_lossless.xlsx`;
+  }
+
   function switchStage(targetStage) {
     [stageUpload, stageConfigure, stageConverting, stageComplete].forEach((panel) => {
       if (panel === targetStage) {
@@ -97,51 +154,19 @@
     });
   }
 
-  // ---------------- Intake / Upload / Local Path ----------------
+  // ---------------- File Intake ----------------
 
-  function uploadFileStream(file) {
+  function inspectSelectedFile(file) {
     if (!file) return;
+    state.mode = "worker";
+    state.jobId = null;
     uploadProgressWrap.classList.remove("hidden");
-    uploadProgressBar.style.width = "0%";
-    uploadPercentText.textContent = "0%";
-    uploadStatusText.textContent = `Reading ${file.name} (${formatBytes(file.size)})…`;
+    uploadProgressBar.style.width = "100%";
+    uploadPercentText.textContent = "";
+    uploadStatusText.textContent = `Inspecting ${file.name} (${formatBytes(file.size)})…`;
 
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/upload", true);
-    xhr.setRequestHeader("X-Filename", encodeURIComponent(file.name));
-    xhr.setRequestHeader("Content-Type", "application/octet-stream");
-
-    xhr.upload.onprogress = (evt) => {
-      if (evt.lengthComputable) {
-        const pct = Math.round((evt.loaded / evt.total) * 100);
-        uploadProgressBar.style.width = `${pct}%`;
-        uploadPercentText.textContent = `${pct}%`;
-        if (pct === 100) {
-          uploadStatusText.textContent = "Inspecting CSV structure…";
-        }
-      }
-    };
-
-    xhr.onload = () => {
-      uploadProgressWrap.classList.add("hidden");
-      if (xhr.status >= 200 && xhr.status < 300) {
-        const data = JSON.parse(xhr.responseText);
-        hydratePreviewStage(data);
-      } else {
-        let err = "Upload failed.";
-        try {
-          err = JSON.parse(xhr.responseText).error || err;
-        } catch (_) {}
-        showToast(err, true);
-      }
-    };
-
-    xhr.onerror = () => {
-      uploadProgressWrap.classList.add("hidden");
-      showToast("Network error while reading file.", true);
-    };
-
-    xhr.send(file);
+    const worker = ensureWorker();
+    worker.postMessage({ type: "inspect", file });
   }
 
   async function openLocalPath() {
@@ -160,6 +185,7 @@
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Unable to open file.");
+      state.mode = "server";
       hydratePreviewStage(data);
     } catch (err) {
       showToast(err.message, true);
@@ -172,7 +198,7 @@
   // ---------------- Preview Stage ----------------
 
   function hydratePreviewStage(data) {
-    state.jobId = data.job_id;
+    state.jobId = data.job_id || null;
     state.filename = data.filename;
     state.profile = data.profile;
 
@@ -242,7 +268,7 @@
     }
   }
 
-  // ---------------- Conversion & Refined Animations ----------------
+  // ---------------- Conversion & Animations ----------------
 
   function resetConvertingVisuals() {
     state.animTarget = { rows: 0, speed: 0, pct: 0, elapsed: 0 };
@@ -288,30 +314,36 @@
   }
 
   async function startConversion() {
+    switchStage(stageConverting);
+    resetConvertingVisuals();
+    startTelemetryLoop();
+
+    if (state.mode === "worker") {
+      ensureWorker().postMessage({ type: "convert" });
+      return;
+    }
+
+    // Server mode (when opened via local file path on localhost)
     if (!state.jobId) return;
     if (state.eventSource) {
       state.eventSource.close();
       state.eventSource = null;
     }
 
-    switchStage(stageConverting);
-    resetConvertingVisuals();
-    startTelemetryLoop();
-
-    // Zero settings: always strict verbatim preservation with auto-detected dialect
-    const payloadOptions = {
-      value_mode: "verbatim",
-      has_header: true,
-      freeze_header: true,
-      auto_filter: true,
-      null_as_empty: true,
-    };
-
     try {
       const res = await fetch("/api/convert", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ job_id: state.jobId, options: payloadOptions }),
+        body: JSON.stringify({
+          job_id: state.jobId,
+          options: {
+            value_mode: "verbatim",
+            has_header: true,
+            freeze_header: true,
+            auto_filter: true,
+            null_as_empty: true,
+          },
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Conversion failed to start.");
@@ -339,7 +371,7 @@
 
         setTimeout(() => {
           stopTelemetryLoop();
-          showCompletionStage(s);
+          showCompletionStage(s, `/api/download?job_id=${encodeURIComponent(state.jobId)}`);
         }, 260);
       });
 
@@ -361,10 +393,9 @@
     }
   }
 
-  function showCompletionStage(stats) {
+  function showCompletionStage(stats, href) {
     switchStage(stageComplete);
 
-    // Retrigger precision vector ring & check stroke
     precisionCheckSvg.classList.remove("animate");
     void precisionCheckSvg.offsetWidth;
     precisionCheckSvg.classList.add("animate");
@@ -380,7 +411,8 @@
     finalTime.textContent = `${stats.elapsed_seconds}s`;
     finalSheets.textContent = String(stats.sheets_created || 1);
 
-    downloadBtn.href = `/api/download?job_id=${encodeURIComponent(state.jobId)}`;
+    downloadBtn.href = href;
+    downloadBtn.download = outputFilename(state.filename);
   }
 
   // ---------------- Event Wiring ----------------
@@ -400,7 +432,7 @@
 
   fileInput.addEventListener("change", () => {
     if (fileInput.files && fileInput.files[0]) {
-      uploadFileStream(fileInput.files[0]);
+      inspectSelectedFile(fileInput.files[0]);
       fileInput.value = "";
     }
   });
@@ -424,7 +456,7 @@
   dropzone.addEventListener("drop", (e) => {
     const files = e.dataTransfer?.files;
     if (files && files[0]) {
-      uploadFileStream(files[0]);
+      inspectSelectedFile(files[0]);
     }
   });
 
